@@ -183,13 +183,16 @@ The preset ships a `comments` CLI that checks and wraps prose comments in JavaSc
 comments list                      # inspect comments in uncommitted changes
 comments list src --suspicious     # only comments with verdicts or hints
 comments check --base main         # fail (exit 1) on layout violations since main
+comments check --range main...HEAD # the same, for committed changes only
 comments wrap src/a.ts:42          # print the exact rewrap of one comment
 comments agent                     # fix flagged comments with an agent, then rewrap
 comments agent --all               # review wording of every comment in scope
 comments agent -p "Reword freely"  # append extra instructions for this run
 ```
 
-By default, commands check comments on uncommitted lines (including untracked files). Pass targets (`file`, `dir`, `file:line`, `file:start-end`) or scope flags (`--base <ref>`, `--repo`, `--whole-files`, `--include`, `--ignore`). Add `comments-ignore` inside any comment to skip it. Run `comments --help` for all flags.
+By default, commands check comments on uncommitted lines (including untracked files). Pass targets (`file`, `dir`, `file:line`, `file:start-end`) or one of the scope flags `--base <ref>`, `--range <a..b>`, and `--repo`. `--whole-files` widens the changes of the default scope, `--base`, and `--range` to every comment in the changed files (a file that git diffs as binary has no changed lines), and `--include` and `--ignore` filter the files of any scope. Add `comments-ignore` inside any comment to skip it. Run `comments --help` for all flags.
+
+`--range` takes a commit range like `git diff` does: `a..b` covers the changes from `a` to `b`, `a...b` the changes on `b` since its merge base with `a`, and a side left out stands for `HEAD`. It reads the files as `b` has them, not as the working tree has them, so `list` and `check` report the committed lines even when there are uncommitted changes. The configuration still comes from the working tree. `agent` and `hook` edit the working tree, so they take `--base` instead of `--range`. In `report` mode, `hook` accepts `--range`.
 
 ### Configuration
 

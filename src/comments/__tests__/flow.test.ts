@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { buildInvocation, buildPrompt, CHILD_ENV, DEFAULT_RULES, describeAgent, runAgent } from '../agent.js';
@@ -105,6 +105,37 @@ describe('parseUnifiedDiff', () => {
 
     expect(parseUnifiedDiff(diff)).toEqual(new Map([['src/a.ts', new Set([1, 2, 10])]]));
   });
+
+  it('gives the same lines with context as without it', () => {
+    const diff = [
+      '--- a/src/a.ts',
+      '+++ b/src/a.ts',
+      '@@ -1,8 +1,8 @@',
+      ' keep',
+      '+one',
+      '+two',
+      ' keep',
+      '-gone',
+      ' keep',
+      '-old',
+      '+new',
+      ' keep',
+      '',
+      '-last',
+      '--- a/src/b.ts',
+      '+++ b/src/b.ts',
+      '@@ -1,0 +2 @@',
+      '+added',
+    ].join('\n');
+
+    // the empty line is a blank context line without its space, as `diff.suppressBlankEmpty` writes it
+    expect(parseUnifiedDiff(diff)).toEqual(
+      new Map([
+        ['src/a.ts', new Set([2, 3, 4, 5, 6, 8, 9])],
+        ['src/b.ts', new Set([2])],
+      ]),
+    );
+  });
 });
 
 describe('Project', () => {
@@ -175,6 +206,171 @@ describe('Project', () => {
     expect(await filesIn(config, {})).toEqual(['src/b.ts']);
     expect(await filesIn(config, { targets: ['.'] })).toEqual(['src/b.ts']);
     expect(await filesIn(config, { targets: ['a.ts', 'src/generated/c.ts:1'] })).toEqual([]);
+
+    git('commit', '-qam', 'edit');
+
+    expect(await filesIn(config, { range: 'HEAD~1..HEAD' })).toEqual(['src/b.ts']);
+  });
+
+  it('only counts changed lines, whatever the git config says about context between hunks', async () => {
+    const source = '/**\n * x\n * y\n */\n';
+
+    initRepo({ 'a.ts': `export const a = 1;\n${source}export const b = 1;\n` });
+    git('config', 'diff.interHunkContext', '5');
+    writeFileSync(path.join(directory, 'a.ts'), `export const a = 2;\n${source}export const b = 2;\n`);
+
+    const [analysis] = await createProject({}).analyze({});
+
+    expect(analysis.comments).toEqual([]);
+  });
+
+  it('rejects more than one of targets, `repo`, `base`, and `range`', async () => {
+    initRepo({ 'a.ts': 'export const a = 1;\n' });
+
+    const scopes: Scope[] = [
+      { targets: ['a.ts'], base: 'HEAD' },
+      { targets: ['a.ts'], range: 'HEAD..HEAD' },
+      { repo: true, range: 'HEAD..HEAD' },
+      { base: 'HEAD', range: 'HEAD..HEAD' },
+    ];
+
+    for (const scope of scopes) {
+      await expect(createProject({}).analyze(scope)).rejects.toThrow(
+        'comments: pass only one of targets, --repo, --base, and --range',
+      );
+    }
+  });
+
+  it('considers committed and uncommitted changes since the merge base with `base`', async () => {
+    initRepo({ 'a.ts': 'export const a = 1;\n', 'b.ts': 'export const b = 1;\n' });
+    writeFileSync(path.join(directory, 'a.ts'), '/**\n * x\n * y\n */\nexport const a = 1;\n');
+    git('commit', '-qam', 'a');
+    writeFileSync(path.join(directory, 'b.ts'), '/**\n * x\n * y\n */\nexport const b = 1;\n');
+
+    const analyses = await createProject({}).analyze({ base: 'HEAD~1' });
+
+    expect(analyses.map((analysis) => analysis.file)).toEqual(['a.ts', 'b.ts']);
+    await expect(createProject({}).analyze({ base: 'nope' })).rejects.toThrow('comments: nope is not a commit');
+  });
+});
+
+function comment(text: string): string {
+  return `/**\n * ${text}\n * y\n */\n`;
+}
+
+describe('a commit range', () => {
+  const first = `${comment('one')}export const a = 1;\n`;
+  const second = `${first}${comment('two')}`;
+
+  function gitOutput(...args: string[]): string {
+    return execFileSync('git', args, { cwd: directory, encoding: 'utf8' }).trim();
+  }
+
+  function commit(files: Record<string, string>): void {
+    for (const [file, content] of Object.entries(files)) {
+      writeFileSync(path.join(directory, file), content);
+    }
+
+    git('add', '-A');
+    git('commit', '-q', '-m', 'change');
+  }
+
+  async function startLines(scope: Scope) {
+    const analyses = await createProject({}).analyze(scope);
+
+    return analyses.map((analysis) => [analysis.file, analysis.comments.map((report) => report.startLine)]);
+  }
+
+  it('considers the comments that changed between two commits, in the text of the later commit', async () => {
+    initRepo({ 'a.ts': first });
+    commit({ 'a.ts': second });
+    writeFileSync(path.join(directory, 'a.ts'), `// moved\n// down\n${second}`);
+
+    const [analysis] = await createProject({}).analyze({ range: 'HEAD~1..HEAD' });
+
+    expect(analysis.source).toBe(second);
+    expect(analysis.comments.map((report) => [report.startLine, report.text])).toEqual([[6, comment('two').trim()]]);
+    expect(await startLines({ range: 'HEAD~1..HEAD', wholeFiles: true })).toEqual([['a.ts', [1, 6]]]);
+  });
+
+  it('leaves out a side for `HEAD`, and compares from the merge base with three dots', async () => {
+    initRepo({ 'a.ts': first, 'b.ts': first });
+    git('branch', 'side');
+    commit({ 'a.ts': second });
+    git('tag', 'main-change');
+    git('checkout', '-q', 'side');
+    commit({ 'b.ts': second });
+
+    // from `main-change` to `side`, a.ts loses its second comment
+    expect(await startLines({ range: 'main-change..' })).toEqual([
+      ['a.ts', []],
+      ['b.ts', [6]],
+    ]);
+
+    expect(await startLines({ range: 'main-change...' })).toEqual([['b.ts', [6]]]);
+
+    expect(await startLines({ range: '..main-change' })).toEqual([
+      ['a.ts', [6]],
+      ['b.ts', []],
+    ]);
+  });
+
+  it('reads files that the working tree no longer has, and skips deleted files and symlinks', async () => {
+    initRepo({ 'a.ts': first, 'gone.ts': second });
+    symlinkSync('a.ts', path.join(directory, 'link.ts'));
+    commit({ 'b.ts': second });
+    rmSync(path.join(directory, 'gone.ts'));
+    git('commit', '-qam', 'delete');
+    rmSync(path.join(directory, 'b.ts'));
+
+    expect(await startLines({ range: 'HEAD~2..HEAD' })).toEqual([['b.ts', [1, 6]]]);
+  });
+
+  it('reads files with multibyte characters, CRLF, and byte order marks from one commit', async () => {
+    const texts = {
+      'a.ts': `${comment('Öffnet — 開く 🔌')}export const a = '✓';\n`,
+      'b.ts': `\uFEFF${comment('bom')}`.replaceAll('\n', '\r\n'),
+      'c.ts': `${comment('ascii')}export const c = 1;\n`,
+    };
+
+    // keeps `core.autocrlf` from changing the line endings of b.ts in the commit
+    initRepo({ '.gitattributes': 'b.ts -text\n', 'a.ts': '', 'b.ts': '', 'c.ts': '' });
+    commit(texts);
+    rmSync(path.join(directory, 'a.ts'));
+
+    const analyses = await createProject({}).analyze({ range: 'HEAD~1..HEAD' });
+
+    expect(Object.fromEntries(analyses.map((analysis) => [analysis.file, analysis.source]))).toEqual(texts);
+  });
+
+  it('accepts any revision that names a commit', async () => {
+    initRepo({ 'a.ts': first });
+    commit({ 'a.ts': second });
+
+    expect(await startLines({ range: ':/init..HEAD' })).toEqual([['a.ts', [6]]]);
+  });
+
+  it('rejects ranges that git does not know', async () => {
+    initRepo({ 'a.ts': first });
+
+    // gives HEAD a parent, which `git rev-parse --verify HEAD^@` prints before it fails
+    commit({ 'a.ts': second });
+
+    const orphan = gitOutput('commit-tree', gitOutput('rev-parse', 'HEAD^{tree}'), '-m', 'orphan');
+
+    const errors: [string, string][] = [
+      ['HEAD', 'comments: --range expects a..b or a...b, got HEAD'],
+      ['nope..HEAD', 'comments: nope is not a commit'],
+      ['^HEAD..HEAD', 'comments: ^HEAD is not a commit'],
+      ['HEAD^@..HEAD', 'comments: HEAD^@ is not a commit'],
+      ['HEAD:a.ts..HEAD', 'comments: HEAD:a.ts is not a commit'],
+      ['HEAD..--output=x', 'comments: --output=x is not a commit'],
+      [`${orphan}...HEAD`, `comments: ${orphan} and HEAD have no merge base`],
+    ];
+
+    for (const [range, message] of errors) {
+      await expect(createProject({}).analyze({ range })).rejects.toThrow(message);
+    }
   });
 });
 
@@ -655,6 +851,25 @@ describe('runFlow', () => {
 
     expect(summary.remaining.map((comment) => comment.startLine)).toEqual([6]);
     expect(readFileSync(path.join(directory, 'a.ts'), 'utf8')).toBe(`${misformatted}/**\n * x\n * y\n */\n`);
+  });
+
+  it('reports the comments of a commit range, which the agent may not edit', async () => {
+    const source = '/**\n * x\n * y\n */\nexport const a = 1;\n';
+
+    initRepo({ 'a.ts': 'export const a = 1;\n' });
+    writeFileSync(path.join(directory, 'a.ts'), source);
+    git('commit', '-qam', 'comment');
+
+    const run = (mode: 'agent' | 'report') => {
+      return runFlow(createProject({}), { range: 'HEAD~1..HEAD' }, { ...options, mode, select: 'suspicious' });
+    };
+
+    await expect(run('agent')).rejects.toThrow('pass --base instead of --range');
+
+    const report = await run('report');
+
+    expect(report.remaining.map((remaining) => remaining.startLine)).toEqual([1]);
+    expect(readFileSync(path.join(directory, 'a.ts'), 'utf8')).toBe(source);
   });
 
   it('hands suspicious comments to the agent and verifies the result', async () => {

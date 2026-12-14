@@ -38,10 +38,13 @@ Commands:
   hook     Stop-hook entry point for agents (reads the hook payload from stdin)
 
 Targets are files, directories, file:line, or file:start-end. Without targets, only comments
-overlapping uncommitted changes (and untracked files) are considered.
+overlapping uncommitted changes (and untracked files) are considered. Targets, --base, --range,
+and --repo can't be combined.
 
 Options:
-  --base <ref>            Consider changes since the merge base with <ref>
+  --base <ref>            Consider changes since the merge base with <ref>, including uncommitted ones
+  --range <a..b>          Consider changes between two commits, in the files as b has them, like git diff
+                          (a...b starts at their merge base, and a side left out is HEAD). Not for agent
   --whole-files           Consider every comment in the changed files, not only comments on changed lines
   --repo                  Consider every file in the repository
   --include <glob>        Only consider matching files, repeatable. Replaces include from the config file
@@ -108,6 +111,7 @@ const OPTIONS = {
   instructions: { type: 'string' },
   prompt: { type: 'string', short: 'p' },
   base: { type: 'string' },
+  range: { type: 'string' },
   'whole-files': { type: 'boolean' },
   repo: { type: 'boolean' },
   suspicious: { type: 'boolean' },
@@ -232,7 +236,13 @@ async function createProject(cwd: string, values: Values) {
 }
 
 function scopeFrom(positionals: readonly string[], values: Values): Scope {
-  return { targets: positionals, base: values.base, wholeFiles: values['whole-files'], repo: values.repo };
+  return {
+    targets: positionals,
+    base: values.base,
+    range: values.range,
+    wholeFiles: values['whole-files'],
+    repo: values.repo,
+  };
 }
 
 function selectFrom(values: Values, project: Project): AgentScope {
@@ -309,11 +319,12 @@ function commentsOf(analyses: readonly FileAnalysis[]): CommentReport[] {
  * An empty result from the default scope is easy to mistake for a bug.
  */
 function hintEmptyScope(analyses: readonly FileAnalysis[], scope: Scope): void {
-  const isDefaultScope = (scope.targets ?? []).length === 0 && !scope.repo && !scope.base;
+  const isDefaultScope =
+    (scope.targets ?? []).length === 0 && !scope.repo && scope.base === undefined && scope.range === undefined;
 
   if (analyses.length === 0 && isDefaultScope) {
     log(
-      'comments: no uncommitted changes in JavaScript, TypeScript, or Rust files. Pass --repo, --base <ref>, or files to widen the scope.',
+      'comments: no uncommitted changes in JavaScript, TypeScript, or Rust files. Pass --repo, --base <ref>, --range <a..b>, or files to widen the scope.',
     );
   }
 }
@@ -335,7 +346,9 @@ function parseRunner(value: string | undefined): AgentRunner | undefined {
   return value as AgentRunner | undefined;
 }
 
-async function runWrap(project: Project, targets: readonly string[], values: Values): Promise<number> {
+async function runWrap(project: Project, scope: Scope, values: Values): Promise<number> {
+  const targets = scope.targets ?? [];
+
   if (targets.length === 0 || targets.some((target) => !/:\d+(?:-\d+)?$/.test(target))) {
     throw new Error('comments: wrap expects file:line targets, e.g. `comments wrap src/a.ts:12`');
   }
@@ -343,7 +356,7 @@ async function runWrap(project: Project, targets: readonly string[], values: Val
   const results: { file: string; startLine: number; endLine: number; text: string }[] = [];
 
   for (const target of targets) {
-    const analyses = await project.analyze({ targets: [target] });
+    const analyses = await project.analyze({ ...scope, targets: [target] });
     const comments = commentsOf(analyses);
     const skipped = skippedFiles(analyses).at(0);
 
@@ -519,7 +532,7 @@ export async function main(argv: readonly string[]): Promise<number> {
       return comments.length > 0 ? 1 : 0;
     }
     case 'wrap': {
-      return runWrap(project, targets, values);
+      return runWrap(project, scope, values);
     }
     case 'agent': {
       const options: FlowOptions = {

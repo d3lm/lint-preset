@@ -2,7 +2,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { inspectSource, type AnalyzeOptions, type CommentReport, type SyntaxFailure } from './analyze.js';
 import { DEFAULT_EXTENSIONS, PrettierOptionsResolver, RustfmtOptionsResolver, type CommentsConfig } from './config.js';
-import { getChangedLines, listFiles, snapshotChanges } from './git.js';
+import { getChanges, listFiles, readBlobs, snapshotChanges } from './git.js';
 
 export interface Scope {
   /**
@@ -11,6 +11,12 @@ export interface Scope {
    */
   readonly targets?: readonly string[];
   readonly base?: string;
+
+  /**
+   * Considers the changes between two commits, written `a..b` or `a...b` like for `git diff`.
+   * The files are read as `b` holds them, not as the working tree holds them.
+   */
+  readonly range?: string;
 
   /**
    * Considers every comment in the files of the git scope instead of only those on changed lines.
@@ -29,6 +35,11 @@ export interface FileAnalysis {
    */
   readonly file: string;
   readonly absolute: string;
+
+  /**
+   * Holds the analyzed text. For a `range`, that is the text of a commit, which can differ from
+   * the file at `absolute`.
+   */
   readonly source: string;
   readonly comments: readonly CommentReport[];
 
@@ -40,6 +51,15 @@ export interface FileAnalysis {
 }
 
 type LineFilter = Set<number> | 'all';
+
+interface Candidate {
+  readonly filter: LineFilter;
+
+  /**
+   * Holds the text of the file, from the working tree or from the commit that a range ends at.
+   */
+  readonly source: string;
+}
 
 const DEFAULT_WIDTH = 80;
 const DEFAULT_MAX_WIDTH = 120;
@@ -73,6 +93,17 @@ function walkDirectory(directory: string, files: string[] = []): string[] {
   }
 
   return files;
+}
+
+/**
+ * Targets, `repo`, `base`, and `range` each choose the files on their own, so only one may be set.
+ */
+function checkScope(scope: Scope): void {
+  const sources = [(scope.targets?.length ?? 0) > 0, scope.repo === true, scope.base, scope.range];
+
+  if (sources.filter((source) => source !== undefined && source !== false).length > 1) {
+    throw new Error('comments: pass only one of targets, --repo, --base, and --range');
+  }
 }
 
 function overlaps(comment: CommentReport, filter: LineFilter): boolean {
@@ -128,13 +159,22 @@ export class Project {
     return listFiles(this.root, [path.relative(this.root, directory) || '.']).map((file) => path.join(this.root, file));
   }
 
-  collect(scope: Scope): Map<string, LineFilter> {
-    const files = new Map<string, LineFilter>();
+  collect(scope: Scope): Map<string, Candidate> {
+    checkScope(scope);
+
+    const files = new Map<string, Candidate>();
 
     const add = (absolute: string, filter: LineFilter): void => {
-      if (this._isIncluded(absolute) && existsSync(absolute)) {
-        files.set(absolute, mergeFilter(files.get(absolute), filter));
+      if (!this._isIncluded(absolute) || !existsSync(absolute)) {
+        return;
       }
+
+      const existing = files.get(absolute);
+
+      files.set(absolute, {
+        filter: mergeFilter(existing?.filter, filter),
+        source: existing?.source ?? readFileSync(absolute, 'utf8'),
+      });
     };
 
     if (scope.targets && scope.targets.length > 0) {
@@ -181,8 +221,31 @@ export class Project {
       throw new Error('comments: not a git repository, so pass files or directories explicitly');
     }
 
-    for (const [file, lines] of getChangedLines(this.root, scope)) {
-      add(path.join(this.root, file), scope.wholeFiles ? 'all' : lines);
+    const { lines, blobs } = getChanges(this.root, scope);
+    const changed = [...lines].map(([file, filter]) => [file, scope.wholeFiles ? 'all' : filter] as const);
+
+    if (blobs === undefined) {
+      for (const [file, filter] of changed) {
+        add(path.join(this.root, file), filter);
+      }
+
+      return files;
+    }
+
+    const committed = changed.flatMap(([file, filter]) => {
+      const absolute = path.join(this.root, file);
+      const object = blobs.get(file);
+
+      return object !== undefined && this._isIncluded(absolute) ? [{ absolute, filter, object }] : [];
+    });
+
+    const sources = readBlobs(
+      this.root,
+      committed.map(({ object }) => object),
+    );
+
+    for (const [index, { absolute, filter }] of committed.entries()) {
+      files.set(absolute, { filter, source: sources[index] });
     }
 
     return files;
@@ -193,7 +256,15 @@ export class Project {
     filter: LineFilter = 'all',
     overrides: Pick<AnalyzeOptions, 'exact'> = {},
   ): Promise<FileAnalysis> {
-    const source = readFileSync(absolute, 'utf8');
+    return this._analyzeSource(absolute, readFileSync(absolute, 'utf8'), filter, overrides);
+  }
+
+  private async _analyzeSource(
+    absolute: string,
+    source: string,
+    filter: LineFilter,
+    overrides: Pick<AnalyzeOptions, 'exact'> = {},
+  ): Promise<FileAnalysis> {
     const isRust = absolute.endsWith('.rs');
     const formatter = isRust ? this._rustfmt.resolve(absolute) : await this._prettier.resolve(absolute);
 
@@ -230,8 +301,8 @@ export class Project {
   async analyze(scope: Scope): Promise<FileAnalysis[]> {
     const results: FileAnalysis[] = [];
 
-    for (const [absolute, filter] of this.collect(scope)) {
-      results.push(await this.analyzeFile(absolute, filter));
+    for (const [absolute, { filter, source }] of this.collect(scope)) {
+      results.push(await this._analyzeSource(absolute, source, filter));
     }
 
     return results.toSorted((a, b) => a.file.localeCompare(b.file));

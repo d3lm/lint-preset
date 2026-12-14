@@ -252,6 +252,37 @@ describe('--cwd', () => {
   });
 });
 
+describe('--range', () => {
+  it('checks the comments of the commits, even when the working tree fixed them', async () => {
+    const git = (...args: string[]) => execFileSync('git', args, { cwd: directory, stdio: 'ignore' });
+
+    git('init', '-q');
+    git('config', 'user.email', 'test@example.com');
+    git('config', 'user.name', 'Test');
+    writeFileSync(path.join(directory, 'a.ts'), 'export const a = 1;\n');
+    git('add', '-A');
+    git('commit', '-q', '-m', 'init');
+    writeFileSync(path.join(directory, 'a.ts'), verdict);
+    git('commit', '-qam', 'comment');
+    writeFileSync(path.join(directory, 'a.ts'), 'export const a = 1;\n');
+
+    const range = await capture(['check', '--range', 'HEAD~1..HEAD', '--cwd', directory, '--width', '80']);
+    const uncommitted = await capture(['check', '--cwd', directory, '--width', '80']);
+
+    expect(range.code).toBe(1);
+    expect(range.stdout).toContain('a.ts:1-3 jsdoc, width 80, suspicious: overflow');
+    expect(uncommitted.code).toBe(0);
+
+    await expect(main(['agent', '--range', 'HEAD~1..HEAD', '--cwd', directory])).rejects.toThrow(
+      'pass --base instead of --range',
+    );
+
+    await expect(main(['wrap', 'a.ts:1', '--range', 'HEAD~1..HEAD', '--cwd', directory])).rejects.toThrow(
+      'pass only one of targets, --repo, --base, and --range',
+    );
+  });
+});
+
 describe('hook', () => {
   it('exits with 0 and reports arguments that it cannot use as a message', async () => {
     for (const flags of [['--no-such-flag'], ['--host', 'gemini']]) {

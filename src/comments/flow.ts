@@ -353,6 +353,10 @@ async function analyzeAfterAgent(
 }
 
 export async function runFlow(project: Project, scope: Scope, options: FlowOptions): Promise<FlowSummary> {
+  if (options.mode === 'agent' && scope.range !== undefined) {
+    throw new Error('comments: the agent edits the working tree, not commits, so pass --base instead of --range');
+  }
+
   const reporter = options.reporter ?? SILENT_REPORTER;
   const analyses = await project.analyze(scope);
 
